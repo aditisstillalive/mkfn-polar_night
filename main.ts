@@ -1,0 +1,158 @@
+// Polar Night: a high-beta basket with a basket-level circuit breaker, for the hourly Solana bars replay.
+//
+// Why this shape: on the dev window (136 hourly bars, every asset down 3-14%) and on its time-reversed and
+// price-inverted copies (synthetic uptrends with the same volatility), hourly timing signals (EMA trend,
+// cross-sectional momentum, tight stops) lost to their own fees and whipsaw in cold-started 72-bar windows,
+// the final phase's length. What held up is the exposure choice: hold the highest-beta names, which beat the
+// equal-weight buy-and-hold whenever the market rises, and step to cash only on a real crash.
+//
+//   1. Beta pick: rank symbols by mean intrabar range (h - l) / c, a volatility estimate available from bar 0,
+//      blended with a prior measured on the dev window (PRIOR_RANGE_BPS, weight PRIOR_WEIGHT_BARS), and hold
+//      the top BASKET_SIZE at ~25% each (the weight cap), fully invested.
+//   2. Two-tranche entry: half the target on the first bar, the rest on the next. Splitting halves each
+//      order's pool impact and guarantees the 8 fills the guardrail asks for without any filler trades.
+//   3. Circuit breaker: the universe's equal-weight index (closes over their first close) is tracked; when it
+//      falls BREAKER_DROP below its running peak the bot sells everything and holds cash, and re-enters (with a
+//      fresh beta pick) only after the index rebounds REENTRY_RISE off its trough.
+//
+// Deterministic: no clock, no randomness; float arithmetic only on bar data, in a fixed order.
+
+import { BPS, runBars, type BarsState, type Batch, type OrderInput } from './vendor/makefun-bars.ts';
+
+/** How many symbols the basket holds (4 x 25% weight cap = fully invested). */
+const BASKET_SIZE = 4;
+/** Index drawdown from its peak that sends the bot to cash. */
+const BREAKER_DROP = 0.06;
+/** Index rebound off its trough that lets the bot back in. */
+const REENTRY_RISE = 0.03;
+/** Target weight per holding, under the 25% cap so truncation never trips max_weight. */
+const TARGET_WEIGHT_BPS = 2490n;
+/** Slippage caps (price incl. impact vs latest close). Buys are patient; breaker sells must get out. */
+const BUY_SLIPPAGE_BPS = 300;
+const SELL_SLIPPAGE_BPS = 1500;
+/** Mean intrabar range (bps) per symbol over the dev window, the beta prior. */
+const PRIOR_RANGE_BPS: Record<string, number> = { FARTCOIN: 99, JITOSOL: 63, POPCAT: 98, RAY: 86, SOL: 63, WETH: 57, WIF: 89 };
+/** The prior counts as this many bars of live range. */
+const PRIOR_WEIGHT_BARS = 24;
+/** The guardrail's trade floor (hello carries no guardrails, so it is named here). */
+const MIN_TRADES = 8;
+
+interface RangeStat { sum: number; n: number }
+
+const base = new Map<string, number>(); // first close per symbol, the index's base
+const ranges = new Map<string, RangeStat>(); // intrabar range accumulator per symbol
+let invested = true; // breaker state: true = holding the basket, false = in cash
+let peak = 1;
+let trough = 1;
+let basket: string[] = [];
+let tranche = 0; // entry tranches sent since the last (re-)entry: 0, 1 or 2
+let filled = 0; // our filled orders so far
+
+function observe(batch: Batch): void {
+  for (const b of batch.bars) {
+    const c = Number(b.c);
+    if (!base.has(b.symbol)) base.set(b.symbol, c);
+    const r = ranges.get(b.symbol) ?? { sum: 0, n: 0 };
+    r.sum += (Number(b.h) - Number(b.l)) / c;
+    r.n += 1;
+    ranges.set(b.symbol, r);
+  }
+  for (const f of batch.fills) if (f.status === 'filled' && !f.client_id.startsWith('_')) filled++;
+}
+
+/** The universe's equal-weight index: mean of latest close / first close over symbols seen. */
+function indexLevel(state: BarsState): number {
+  let sum = 0;
+  let n = 0;
+  for (const { symbol } of state.hello.symbols) {
+    const c = state.close(symbol);
+    const b0 = base.get(symbol);
+    if (c === null || b0 === undefined) continue;
+    sum += Number(c) / b0;
+    n++;
+  }
+  return n === 0 ? 1 : sum / n;
+}
+
+/** The BASKET_SIZE symbols with the highest blended range estimate, ties in universe order. */
+function pickBasket(state: BarsState): string[] {
+  const k = Math.min(BASKET_SIZE, state.hello.caps.max_open_positions);
+  const est = (s: string): number => {
+    const r = ranges.get(s) ?? { sum: 0, n: 0 };
+    const prior = (PRIOR_RANGE_BPS[s] ?? 0) / 10_000;
+    return (PRIOR_WEIGHT_BARS * prior + r.sum) / (PRIOR_WEIGHT_BARS + r.n);
+  };
+  return state.hello.symbols
+    .map((s) => s.symbol)
+    .filter((s) => state.close(s) !== null)
+    .map((s, i) => ({ s, e: est(s), i }))
+    .sort((a, b) => b.e - a.e || a.i - b.i)
+    .slice(0, k)
+    .map((x) => x.s);
+}
+
+function updateBreaker(state: BarsState): void {
+  const x = indexLevel(state);
+  if (invested) {
+    if (x > peak) peak = x;
+    if (x < peak * (1 - BREAKER_DROP)) {
+      invested = false;
+      trough = x;
+    }
+  } else {
+    if (x < trough) trough = x;
+    if (x > trough * (1 + REENTRY_RISE)) {
+      invested = true;
+      peak = x;
+      basket = [];
+      tranche = 0;
+    }
+  }
+}
+
+function sellAll(state: BarsState): OrderInput[] {
+  return [...state.positions].map(([symbol, p]) => ({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: SELL_SLIPPAGE_BPS }));
+}
+
+function buyBasket(state: BarsState): OrderInput[] {
+  if (basket.length === 0) basket = pickBasket(state);
+  const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+  const full = (state.equity * TARGET_WEIGHT_BPS) / BPS;
+  // Tranche 1 aims at half the target, tranche 2 at all of it; afterwards only missing symbols are retried.
+  const goal = tranche === 0 ? full / 2n : full;
+  let cash = state.cash;
+  const orders: OrderInput[] = [];
+  for (const symbol of basket) {
+    const held = state.value(symbol, state.positions.get(symbol)?.qty ?? 0n);
+    if (tranche >= 2 && held > 0n) continue;
+    let amount = goal - held;
+    const room = state.weightRoom(symbol);
+    if (amount > room) amount = room;
+    if (amount > cash) amount = cash;
+    if (amount < minNotional || amount * 5n < goal / 2n) continue; // skip slivers
+    cash -= amount;
+    orders.push({ side: 'buy', symbol, notional_quote_units: amount, max_slippage_bps: BUY_SLIPPAGE_BPS });
+  }
+  if (tranche < 2) tranche++;
+  return orders;
+}
+
+await runBars({
+  onBatch(state, batch) {
+    observe(batch);
+    if (state.warmingUp) return [];
+    updateBreaker(state);
+    if (!invested) return sellAll(state);
+    // Sell anything held outside the basket (only possible after a re-pick); its proceeds fund the next bar.
+    const strays = sellAll(state).filter((o) => basket.length > 0 && !basket.includes(o.symbol));
+    if (strays.length > 0) return strays;
+    const orders = buyBasket(state);
+    // Trade floor: if rejections left us short of MIN_TRADES once entry is done, add a small top-up.
+    if (orders.length === 0 && tranche >= 2 && filled < MIN_TRADES && basket.length > 0) {
+      const symbol = basket[filled % basket.length]!;
+      const amount = BigInt(state.hello.fees.min_notional_quote_units) * 5n;
+      if (state.cash >= amount && state.weightRoom(symbol) >= amount) orders.push({ side: 'buy', symbol, notional_quote_units: amount, max_slippage_bps: BUY_SLIPPAGE_BPS });
+    }
+    return orders;
+  },
+});
