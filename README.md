@@ -15,8 +15,8 @@ requires beating buy-and-hold.
 - **Two-tranche entry.** Buy half on the first bar and the rest on the next. Each order's pool impact is halved,
   and the 8-trade guardrail is met with no filler trades.
 - **Circuit breaker (cash fallback).** Track the equal-weight index of all 7 symbols. If it falls 7% below its
-  running peak, sell everything and hold cash. Re-enter, with a fresh pick, after a 2.5% rebound off the trough. An 18% own-equity stop trips the same breaker if the
-  basket alone crashes, keeping drawdown well inside the 25% guardrail.
+  running peak, sell everything and hold cash. Re-enter, with a fresh pick, after a 2.5% rebound off the trough. A 17% stop on own equity from its all-time high sends it to cash for the rest of the run, keeping
+  max drawdown inside the 25% guardrail.
 
 Breaker levels sit mid-plateau in a sensitivity sweep, not at the dev-window optimum. Few parameters, chosen for robustness rather than dev-window fit. EMA-trend, momentum-rotation and tight-stop
 variants all lost to fees and whipsaw. That held on the dev window, its halves, cold-started 72-bar sub-windows,

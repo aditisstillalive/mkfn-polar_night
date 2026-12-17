@@ -14,7 +14,7 @@
 //   3. Circuit breaker: the universe's equal-weight index (closes over their first close) is tracked; when it
 //      falls BREAKER_DROP below its running peak the bot sells everything and holds cash, and re-enters (with a
 //      fresh beta pick) only after the index rebounds REENTRY_RISE off its trough. An own-equity stop
-//      (EQUITY_STOP) trips the same breaker if the basket alone crashes while the broad index holds up.
+//      (EQUITY_STOP, from the all-time equity high) sends it to cash for the rest of the run, no re-entry.
 //
 // Deterministic: no clock, no randomness; float arithmetic only on bar data, in a fixed order.
 
@@ -29,8 +29,12 @@ const BASKET_SIZE = 4;
  */
 const BREAKER_DROP = 0.07;
 const REENTRY_RISE = 0.025;
-/** Own-equity drawdown that trips the breaker whatever the index does: keeps max drawdown well inside the 25% guardrail. */
-const EQUITY_STOP = 0.18;
+/**
+ * Own-equity drawdown from the all-time equity high (how the scorer measures max_drawdown) that sends the
+ * bot to cash for the rest of the run, whatever the index does: with a fill at the next open after it,
+ * that keeps max drawdown inside the 25% guardrail.
+ */
+const EQUITY_STOP = 0.17;
 /** Target weight per holding, under the 25% cap so truncation never trips max_weight. */
 const TARGET_WEIGHT_BPS = 2490n;
 /** Slippage caps (price incl. impact vs latest close). Buys are patient; breaker sells must get out. */
@@ -54,7 +58,8 @@ let peak = 1;
 let trough = 1;
 let basket: string[] = [];
 let filled = 0; // our filled orders so far
-let equityPeak = 0n; // highest equity since the last (re-)entry, for EQUITY_STOP
+let equityPeak = 0n; // all-time high equity, never reset, for EQUITY_STOP
+let locked = false; // EQUITY_STOP tripped: cash until the end, no re-entry
 
 function observe(batch: Batch): void {
   fresh.clear();
@@ -117,10 +122,14 @@ function pickBasket(state: BarsState): string[] {
 function updateBreaker(state: BarsState): void {
   const x = indexLevel(state);
   if (state.equity > equityPeak) equityPeak = state.equity;
-  const equityStopped = Number(state.equity) < Number(equityPeak) * (1 - EQUITY_STOP);
+  if (Number(state.equity) < Number(equityPeak) * (1 - EQUITY_STOP)) locked = true;
+  if (locked) {
+    invested = false;
+    return;
+  }
   if (invested) {
     if (x > peak) peak = x;
-    if (x < peak * (1 - BREAKER_DROP) || equityStopped) {
+    if (x < peak * (1 - BREAKER_DROP)) {
       invested = false;
       trough = x;
     }
@@ -129,7 +138,6 @@ function updateBreaker(state: BarsState): void {
     if (x > trough * (1 + REENTRY_RISE)) {
       invested = true;
       peak = x;
-      equityPeak = state.equity; // measure the equity stop from the re-entry, not the old high
       basket = [];
     }
   }
