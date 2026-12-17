@@ -14,10 +14,11 @@ requires beating buy-and-hold.
   cap). The live estimate is blended with a prior measured on the dev window, so the pick is sensible from bar 0.
 - **Two-tranche entry.** Buy half on the first bar and the rest on the next. Each order's pool impact is halved,
   and the 8-trade guardrail is met with no filler trades.
-- **Circuit breaker (cash fallback).** Track the equal-weight index of all 7 symbols. If it falls 6% below its
-  running peak, sell everything and hold cash. Re-enter, with a fresh pick, after a 3% rebound off the trough.
+- **Circuit breaker (cash fallback).** Track the equal-weight index of all 7 symbols. If it falls 7% below its
+  running peak, sell everything and hold cash. Re-enter, with a fresh pick, after a 2.5% rebound off the trough. An 18% own-equity stop trips the same breaker if the
+  basket alone crashes, keeping drawdown well inside the 25% guardrail.
 
-Three parameters, chosen for robustness rather than dev-window fit. EMA-trend, momentum-rotation and tight-stop
+Breaker levels sit mid-plateau in a sensitivity sweep, not at the dev-window optimum. Few parameters, chosen for robustness rather than dev-window fit. EMA-trend, momentum-rotation and tight-stop
 variants all lost to fees and whipsaw. That held on the dev window, its halves, cold-started 72-bar sub-windows,
 and time-reversed and price-inverted copies (synthetic uptrends).
 

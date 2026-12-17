@@ -13,7 +13,8 @@
 //      order's pool impact and guarantees the 8 fills the guardrail asks for without any filler trades.
 //   3. Circuit breaker: the universe's equal-weight index (closes over their first close) is tracked; when it
 //      falls BREAKER_DROP below its running peak the bot sells everything and holds cash, and re-enters (with a
-//      fresh beta pick) only after the index rebounds REENTRY_RISE off its trough.
+//      fresh beta pick) only after the index rebounds REENTRY_RISE off its trough. An own-equity stop
+//      (EQUITY_STOP) trips the same breaker if the basket alone crashes while the broad index holds up.
 //
 // Deterministic: no clock, no randomness; float arithmetic only on bar data, in a fixed order.
 
@@ -21,10 +22,15 @@ import { BPS, runBars, type BarsState, type Batch, type OrderInput } from './ven
 
 /** How many symbols the basket holds (4 x 25% weight cap = fully invested). */
 const BASKET_SIZE = 4;
-/** Index drawdown from its peak that sends the bot to cash. */
-const BREAKER_DROP = 0.06;
-/** Index rebound off its trough that lets the bot back in. */
-const REENTRY_RISE = 0.03;
+/**
+ * Index drawdown from its peak that sends the bot to cash, and the rebound off its trough that lets it back.
+ * Set at the centre of the plateau the research sim found (drops of 6-7.5% with rebounds of 2-3% scored
+ * alike; 5.5% and 8%+ fell off), not at the dev window's best point.
+ */
+const BREAKER_DROP = 0.07;
+const REENTRY_RISE = 0.025;
+/** Own-equity drawdown that trips the breaker whatever the index does: keeps max drawdown well inside the 25% guardrail. */
+const EQUITY_STOP = 0.18;
 /** Target weight per holding, under the 25% cap so truncation never trips max_weight. */
 const TARGET_WEIGHT_BPS = 2490n;
 /** Slippage caps (price incl. impact vs latest close). Buys are patient; breaker sells must get out. */
@@ -47,6 +53,7 @@ let trough = 1;
 let basket: string[] = [];
 let tranche = 0; // entry tranches sent since the last (re-)entry: 0, 1 or 2
 let filled = 0; // our filled orders so far
+let equityPeak = 0n; // highest equity seen, for EQUITY_STOP
 
 function observe(batch: Batch): void {
   for (const b of batch.bars) {
@@ -93,9 +100,11 @@ function pickBasket(state: BarsState): string[] {
 
 function updateBreaker(state: BarsState): void {
   const x = indexLevel(state);
+  if (state.equity > equityPeak) equityPeak = state.equity;
+  const equityStopped = Number(state.equity) < Number(equityPeak) * (1 - EQUITY_STOP);
   if (invested) {
     if (x > peak) peak = x;
-    if (x < peak * (1 - BREAKER_DROP)) {
+    if (x < peak * (1 - BREAKER_DROP) || equityStopped) {
       invested = false;
       trough = x;
     }
@@ -104,6 +113,7 @@ function updateBreaker(state: BarsState): void {
     if (x > trough * (1 + REENTRY_RISE)) {
       invested = true;
       peak = x;
+      equityPeak = state.equity; // measure the equity stop from the re-entry, not the old high
       basket = [];
       tranche = 0;
     }
