@@ -45,20 +45,23 @@ const MIN_TRADES = 8;
 
 interface RangeStat { sum: number; n: number }
 
-const base = new Map<string, number>(); // first close per symbol, the index's base
-const ranges = new Map<string, RangeStat>(); // intrabar range accumulator per symbol
+const base = new Map<string, number>(); // close per symbol at the first scored batch (or its first bar after), the index's base
+const ranges = new Map<string, RangeStat>(); // intrabar range accumulator per symbol (warm-up bars included)
+const fresh = new Set<string>(); // symbols with a bar in the current batch
+let started = false; // first scored batch seen: breaker state is measured from there, never from warm-up
 let invested = true; // breaker state: true = holding the basket, false = in cash
 let peak = 1;
 let trough = 1;
 let basket: string[] = [];
-let tranche = 0; // entry tranches sent since the last (re-)entry: 0, 1 or 2
 let filled = 0; // our filled orders so far
-let equityPeak = 0n; // highest equity seen, for EQUITY_STOP
+let equityPeak = 0n; // highest equity since the last (re-)entry, for EQUITY_STOP
 
 function observe(batch: Batch): void {
+  fresh.clear();
   for (const b of batch.bars) {
     const c = Number(b.c);
-    if (!base.has(b.symbol)) base.set(b.symbol, c);
+    if (!(c > 0)) continue; // a bar with no usable close carries no range and no price
+    fresh.add(b.symbol);
     const r = ranges.get(b.symbol) ?? { sum: 0, n: 0 };
     r.sum += (Number(b.h) - Number(b.l)) / c;
     r.n += 1;
@@ -74,14 +77,27 @@ function indexLevel(state: BarsState): number {
   for (const { symbol } of state.hello.symbols) {
     const c = state.close(symbol);
     const b0 = base.get(symbol);
-    if (c === null || b0 === undefined) continue;
+    if (c === null || c <= 0n || b0 === undefined) continue;
     sum += Number(c) / b0;
     n++;
   }
   return n === 0 ? 1 : sum / n;
 }
 
-/** The BASKET_SIZE symbols with the highest blended range estimate, ties in universe order. */
+/** On the first scored batch, and for any symbol first priced later: set the index base at its current close. */
+function setBases(state: BarsState): void {
+  for (const { symbol } of state.hello.symbols) {
+    const c = state.close(symbol);
+    if (c !== null && c > 0n && !base.has(symbol)) base.set(symbol, Number(c));
+  }
+  if (!started) {
+    started = true;
+    peak = trough = indexLevel(state);
+    equityPeak = state.equity;
+  }
+}
+
+/** The BASKET_SIZE symbols with the highest blended range estimate, those with a bar in this batch first, ties in universe order. */
 function pickBasket(state: BarsState): string[] {
   const k = Math.min(BASKET_SIZE, state.hello.caps.max_open_positions);
   const est = (s: string): number => {
@@ -92,8 +108,8 @@ function pickBasket(state: BarsState): string[] {
   return state.hello.symbols
     .map((s) => s.symbol)
     .filter((s) => state.close(s) !== null)
-    .map((s, i) => ({ s, e: est(s), i }))
-    .sort((a, b) => b.e - a.e || a.i - b.i)
+    .map((s, i) => ({ s, e: est(s), i, f: fresh.has(s) ? 1 : 0 }))
+    .sort((a, b) => b.f - a.f || b.e - a.e || a.i - b.i)
     .slice(0, k)
     .map((x) => x.s);
 }
@@ -115,7 +131,6 @@ function updateBreaker(state: BarsState): void {
       peak = x;
       equityPeak = state.equity; // measure the equity stop from the re-entry, not the old high
       basket = [];
-      tranche = 0;
     }
   }
 }
@@ -124,45 +139,64 @@ function sellAll(state: BarsState): OrderInput[] {
   return [...state.positions].map(([symbol, p]) => ({ side: 'sell', symbol, qty: p.qty, max_slippage_bps: SELL_SLIPPAGE_BPS }));
 }
 
+/**
+ * Buys toward the basket target, in two tranches by construction: a symbol not held gets half the target
+ * (its first buy), a held one below 3/4 of the target is topped up to it. A rejected order is retried on
+ * the next bar by the same rule. Each buy is bounded by the weight room and the cash left in this reply.
+ */
 function buyBasket(state: BarsState): OrderInput[] {
-  if (basket.length === 0) basket = pickBasket(state);
   const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
   const full = (state.equity * TARGET_WEIGHT_BPS) / BPS;
-  // Tranche 1 aims at half the target, tranche 2 at all of it; afterwards only missing symbols are retried.
-  const goal = tranche === 0 ? full / 2n : full;
   let cash = state.cash;
   const orders: OrderInput[] = [];
   for (const symbol of basket) {
+    if (!fresh.has(symbol)) continue; // no bar this batch: a buy would chase a stale close
     const held = state.value(symbol, state.positions.get(symbol)?.qty ?? 0n);
-    if (tranche >= 2 && held > 0n) continue;
-    let amount = goal - held;
+    let amount: bigint;
+    if (held === 0n) amount = full / 2n;
+    else if (held * 4n < full * 3n) amount = full - held;
+    else continue;
     const room = state.weightRoom(symbol);
     if (amount > room) amount = room;
     if (amount > cash) amount = cash;
-    if (amount < minNotional || amount * 5n < goal / 2n) continue; // skip slivers
+    if (amount < minNotional || amount * 10n < full) continue; // skip slivers
     cash -= amount;
     orders.push({ side: 'buy', symbol, notional_quote_units: amount, max_slippage_bps: BUY_SLIPPAGE_BPS });
   }
-  if (tranche < 2) tranche++;
   return orders;
+}
+
+/** Trade floor: if rejections left us short of MIN_TRADES, one small buy into the first basket symbol that admits it. */
+function tradeFloor(state: BarsState): OrderInput[] {
+  if (filled >= MIN_TRADES) return [];
+  const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+  const amount = minNotional * 5n;
+  for (const symbol of basket) {
+    if (fresh.has(symbol) && state.cash >= amount && state.weightRoom(symbol) >= amount) {
+      return [{ side: 'buy', symbol, notional_quote_units: amount, max_slippage_bps: BUY_SLIPPAGE_BPS }];
+    }
+  }
+  return [];
 }
 
 await runBars({
   onBatch(state, batch) {
     observe(batch);
     if (state.warmingUp) return [];
+    setBases(state);
     updateBreaker(state);
-    if (!invested) return sellAll(state);
-    // Sell anything held outside the basket (only possible after a re-pick); its proceeds fund the next bar.
-    const strays = sellAll(state).filter((o) => basket.length > 0 && !basket.includes(o.symbol));
-    if (strays.length > 0) return strays;
-    const orders = buyBasket(state);
-    // Trade floor: if rejections left us short of MIN_TRADES once entry is done, add a small top-up.
-    if (orders.length === 0 && tranche >= 2 && filled < MIN_TRADES && basket.length > 0) {
-      const symbol = basket[filled % basket.length]!;
-      const amount = BigInt(state.hello.fees.min_notional_quote_units) * 5n;
-      if (state.cash >= amount && state.weightRoom(symbol) >= amount) orders.push({ side: 'buy', symbol, notional_quote_units: amount, max_slippage_bps: BUY_SLIPPAGE_BPS });
+    let orders: OrderInput[];
+    if (!invested) {
+      orders = sellAll(state);
+    } else {
+      if (basket.length === 0) basket = pickBasket(state);
+      // Sell anything held outside the basket (possible after a re-pick) alongside the buys: an unsellable
+      // stray never blocks the others. Its proceeds only fund later bars.
+      const strays = sellAll(state).filter((o) => !basket.includes(o.symbol));
+      const buys = buyBasket(state);
+      orders = [...strays, ...buys];
+      if (orders.length === 0) orders = tradeFloor(state);
     }
-    return orders;
+    return orders.slice(0, state.hello.caps.max_orders_per_bar);
   },
 });
